@@ -1,0 +1,2 @@
+alert_email = "you@example.com"
+api_token   = "replace-with-a-long-random-string"

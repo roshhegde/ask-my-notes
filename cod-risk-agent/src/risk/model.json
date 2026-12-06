@@ -1,0 +1,22 @@
+{
+  "version": "v1-dev600",
+  "weights": {
+    "bias": -1.973,
+    "address_bad": 1.024,
+    "pincode_rto": 0.565,
+    "first_order": 0.443,
+    "customer_rto_rate": 0.508,
+    "log_value": 0.607,
+    "velocity_24h": 0.685,
+    "phone_invalid": 0.849,
+    "night_order": 0.568
+  },
+  "thresholds": {
+    "confirm_address": 0.33,
+    "prepaid_only": 0.49
+  },
+  "llm_band": [
+    0.21,
+    0.57
+  ]
+}
