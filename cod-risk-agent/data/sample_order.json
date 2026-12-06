@@ -1,0 +1,15 @@
+{
+  "order_id": "demo-1",
+  "payment_method": "cod",
+  "order_value": 1641,
+  "pincode": "226010",
+  "city": "Lucknow",
+  "address": "Flat 1, will call when you reach, Gomti Nagar, Lucknow",
+  "phone": "8887395867",
+  "customer": {
+    "prior_orders": 0,
+    "prior_rto": 0
+  },
+  "orders_same_phone_24h": 0,
+  "hour": 20
+}
