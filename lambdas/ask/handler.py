@@ -1,12 +1,23 @@
 """Ask: answer a question using the most relevant chunks of your notes.
 
-POST /ask {"question": "..."} -> {"answer": "...", "sources": [...]}
+POST /ask {"question": "...", "session_id": "optional"}
+    -> {"answer": "...", "sources": [...], "session_id": "..."}
+
+With a session_id, earlier turns are loaded from AgentCore Memory so
+follow-up questions ("tell me more") have context.
+
+The same function is also an MCP tool behind the AgentCore Gateway. The
+Gateway calls it directly with the tool arguments ({"question": ...})
+instead of an HTTP event, and expects a plain JSON result back.
 """
 
 import json
 import math
 import os
+import re
 import urllib.request
+import uuid
+from datetime import datetime, timezone
 
 import boto3
 from botocore.config import Config
@@ -29,11 +40,90 @@ CHAT_MODEL_ID = os.environ.get("CHAT_MODEL_ID", "amazon.nova-micro-v1:0")
 TOP_K = 4
 MAX_QUESTION_CHARS = 500  # cost guard: long prompts cost more tokens
 
+# AgentCore Memory. Empty MEMORY_ID means the feature is off.
+MEMORY_ID = os.environ.get("MEMORY_ID", "")
+HISTORY_TURNS = 3  # question+answer pairs sent back to the model (cost guard)
+ACTOR_ID = "web-user"  # one user for now; with login this becomes the user id
+SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$")
+
 SYSTEM_PROMPT = (
     "You answer questions using only the notes provided. "
     "If the notes don't contain the answer, say you don't know. "
     "Keep answers short and mention which source you used."
 )
+
+_memory = None
+
+
+def memory_client():
+    """Created on first use, so the app still works if Memory is off."""
+    global _memory
+    if _memory is None:
+        _memory = boto3.client("bedrock-agentcore")
+    return _memory
+
+
+def load_history(session_id):
+    """Return earlier turns as Converse messages, oldest first.
+
+    Memory is a nice-to-have: if it fails, answer without history.
+    """
+    if not (MEMORY_ID and session_id):
+        return []
+    try:
+        events = memory_client().list_events(
+            memoryId=MEMORY_ID,
+            actorId=ACTOR_ID,
+            sessionId=session_id,
+            includePayloads=True,
+            maxResults=HISTORY_TURNS * 2,
+        )["events"]
+    except Exception as err:  # noqa: BLE001 - degrade, don't fail the request
+        print(json.dumps({"memory_error": "list_events", "detail": str(err)}))
+        return []
+    return history_to_messages(events)
+
+
+def history_to_messages(events):
+    """AgentCore returns newest first; Converse wants oldest first, alternating roles."""
+    messages = []
+    for event in sorted(events, key=lambda e: e["eventTimestamp"]):
+        for item in event.get("payload", []):
+            turn = item.get("conversational")
+            if not turn:
+                continue
+            role = "user" if turn["role"] == "USER" else "assistant"
+            text = turn["content"]["text"]
+            if messages and messages[-1]["role"] == role:
+                messages[-1]["content"][0]["text"] += "\n" + text
+            else:
+                messages.append({"role": role, "content": [{"text": text}]})
+    # Converse requires the conversation to start with the user.
+    while messages and messages[0]["role"] != "user":
+        messages.pop(0)
+    # ...and we are about to add a user turn, so it must end with the assistant.
+    if messages and messages[-1]["role"] == "user":
+        messages.pop()
+    return messages
+
+
+def save_turn(session_id, question, answer):
+    if not (MEMORY_ID and session_id):
+        return
+    try:
+        memory_client().create_event(
+            memoryId=MEMORY_ID,
+            actorId=ACTOR_ID,
+            sessionId=session_id,
+            eventTimestamp=datetime.now(timezone.utc),
+            payload=[
+                {"conversational": {"role": "USER", "content": {"text": question}}},
+                {"conversational": {"role": "ASSISTANT", "content": {"text": answer}}},
+            ],
+        )
+    except Exception as err:  # noqa: BLE001
+        print(json.dumps({"memory_error": "create_event", "detail": str(err)}))
+
 
 # Survives between warm invocations, so we only re-download index files
 # whose ETag changed.
@@ -106,28 +196,64 @@ def respond(status, body):
     }
 
 
-def handler(event, context):
-    try:
-        question = json.loads(event.get("body") or "{}").get("question", "").strip()
-    except json.JSONDecodeError:
-        return respond(400, {"error": "Body must be JSON"})
+def parse_request(event):
+    """Return (request dict, is_http). Raises ValueError on a bad body."""
+    if "body" in event or "requestContext" in event:
+        try:
+            return json.loads(event.get("body") or "{}"), True
+        except json.JSONDecodeError as err:
+            raise ValueError("Body must be JSON") from err
+    # AgentCore Gateway (MCP tool call): the event *is* the tool arguments.
+    return event, False
+
+
+def answer_question(question, session_id):
+    """Core logic, shared by the HTTP API and the Gateway tool. Returns (status, body)."""
     if not question:
-        return respond(400, {"error": 'Send {"question": "..."}'})
+        return 400, {"error": 'Send {"question": "..."}'}
     if len(question) > MAX_QUESTION_CHARS:
-        return respond(400, {"error": f"Keep questions under {MAX_QUESTION_CHARS} characters"})
+        return 400, {"error": f"Keep questions under {MAX_QUESTION_CHARS} characters"}
+    if session_id and not SESSION_ID_RE.match(session_id):
+        return 400, {"error": "session_id: letters, digits, - and _ only (max 100)"}
+    if MEMORY_ID and not session_id:
+        session_id = uuid.uuid4().hex  # new conversation
 
     chunks = load_index()
     if not chunks:
-        return respond(200, {"answer": "No notes indexed yet. Upload a file to notes/ first.", "sources": []})
+        return 200, {"answer": "No notes indexed yet. Upload a file to notes/ first.", "sources": []}
 
+    history = load_history(session_id)
     best = top_chunks(embed(question), chunks)
     result = bedrock.converse(
         modelId=CHAT_MODEL_ID,
         system=[{"text": SYSTEM_PROMPT}],
-        messages=[{"role": "user", "content": [{"text": build_prompt(question, best)}]}],
+        messages=history
+        + [{"role": "user", "content": [{"text": build_prompt(question, best)}]}],
         inferenceConfig={"maxTokens": 400, "temperature": 0.2},
     )
     answer = result["output"]["message"]["content"][0]["text"]
+    # Save the plain question, not the prompt with notes pasted in: smaller
+    # events cost less and the notes are fetched fresh each time anyway.
+    save_turn(session_id, question, answer)
     sources = sorted({c["source"] for c in best})
-    print(json.dumps({"question_chars": len(question), "usage": result.get("usage")}))
-    return respond(200, {"answer": answer, "sources": sources})
+    print(json.dumps({
+        "question_chars": len(question),
+        "history_messages": len(history),
+        "usage": result.get("usage"),
+    }))
+    body = {"answer": answer, "sources": sources}
+    if session_id:
+        body["session_id"] = session_id
+    return 200, body
+
+
+def handler(event, context):
+    try:
+        request, is_http = parse_request(event or {})
+    except ValueError as err:
+        return respond(400, {"error": str(err)})
+    question = str(request.get("question", "")).strip()
+    session_id = str(request.get("session_id") or "").strip()
+
+    status, body = answer_question(question, session_id)
+    return respond(status, body) if is_http else body

@@ -5,3 +5,6 @@
 .terraform.lock.hcl
 build/
 __pycache__/
+# Outputs of the README demo commands
+infra/out.json
+infra/gateway-style.json

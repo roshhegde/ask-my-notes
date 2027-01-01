@@ -27,6 +27,7 @@ Why no vector database? OpenSearch Serverless costs about $175/month even when i
 | 2 | Ingest Lambda: chunking + Titan embeddings | Embeddings, S3 triggers, IAM least privilege |
 | 3 | Ask Lambda + API Gateway HTTP API | Retrieval, prompt grounding, Bedrock calls |
 | 4 | Tiny static web page | Putting it together |
+| 5 | Amazon Bedrock AgentCore: Memory, Runtime, Gateway (local only) | Agent hosting, conversation memory, tools over MCP |
 
 ## Rough monthly cost (hobby use)
 
@@ -145,7 +146,7 @@ docker compose -f local/compose.yaml up -d     # starts Floci on localhost:4566
 cd infra
 terraform init
 terraform workspace new local                  # first time only; later: terraform workspace select local
-terraform apply                                # 17 resources, all local
+terraform apply                                # about 24 resources, all local
 ```
 
 **Try it**
@@ -165,6 +166,69 @@ The web page works too: serve it (see step 4) and paste the local `ask_url`.
 **Stop:** `docker compose -f local/compose.yaml down`. Floci forgets everything when stopped, and the next `terraform apply` in the `local` workspace recreates it.
 
 **If answers fail with a connection error to Ollama:** quit the Ollama app and run `OLLAMA_HOST=0.0.0.0 ollama serve` so Docker containers can reach it.
+
+## Step 5: AgentCore (local, $0)
+
+[Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/) is AWS's managed platform for running AI agents. This step adds three of its parts on Floci. Read [docs/learning/agentcore.md](docs/learning/agentcore.md) first: it explains each part and what Floci fakes.
+
+| Part | What it does here | Real on Floci? |
+|------|-------------------|----------------|
+| **Memory** | The ask Lambda saves each question and answer per `session_id` and sends the last 3 turns to the model, so follow-ups work | Yes, events are really stored |
+| **Runtime** | Registers the agent in `agent/` as a hosted agent | Registered only; invoking it returns `{"output":"yes"}` |
+| **Gateway** | Exposes the ask Lambda as an MCP tool called `ask_notes` | Registered only; it doesn't route calls |
+
+AgentCore resources are only created in the `local` workspace. On real AWS they stay off unless you set `enable_agentcore = true`.
+
+**Upgrade once** (this step moves the AWS provider from v5 to v6). Run these one at a time:
+```bash
+cd infra
+terraform init -upgrade
+terraform workspace select local
+terraform apply
+terraform output
+```
+You should see `agentcore_memory_id`, `agent_runtime_arn` and `gateway_id`.
+
+**1. Memory: ask a question, then a follow-up.** Run these one at a time:
+```bash
+source ../local/env.sh
+ASK=$(terraform output -raw ask_url)
+curl -s -X POST "$ASK" -H 'content-type: application/json' -d '{"question": "Why does this project avoid OpenSearch?", "session_id": "demo1"}'
+curl -s -X POST "$ASK" -H 'content-type: application/json' -d '{"question": "How much would it cost?", "session_id": "demo1"}'
+```
+The second answer knows "it" means OpenSearch. To see what Memory stored (needs AWS CLI 2.27 or newer, check with `aws --version`):
+```bash
+MEM=$(terraform output -raw agentcore_memory_id)
+aws bedrock-agentcore list-events --memory-id "$MEM" --actor-id web-user --session-id demo1 --include-payloads
+```
+The web page does this for you: it remembers the `session_id` until you click **New conversation**.
+
+**2. Runtime: call the hosted agent** (Floci's stub reply):
+```bash
+ARN=$(terraform output -raw agent_runtime_arn)
+aws bedrock-agentcore invoke-agent-runtime --agent-runtime-arn "$ARN" --runtime-session-id demo-session-0000000000000000000001 --payload '{"prompt": "hi"}' --cli-binary-format raw-in-base64-out out.json
+cat out.json
+```
+You'll see `{"output":"yes"}`. That's Floci. To run the **real** agent, start its container yourself, exactly as AgentCore would:
+```bash
+docker build -t ask-my-notes-agent ../agent
+AGENT_ASK_URL=$(terraform output -raw ask_url | sed 's/localhost/host.docker.internal/')
+docker run -d --name notes-agent -p 8080:8080 -e ASK_URL="$AGENT_ASK_URL" ask-my-notes-agent
+curl -s localhost:8080/ping
+curl -s -X POST localhost:8080/invocations -H 'content-type: application/json' -H 'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: demo1' -d '{"prompt": "What did I write about OpenSearch?"}'
+```
+The reply includes `steps`, showing the agent deciding to call the `ask_notes` tool and what it got back. Stop it with `docker rm -f notes-agent`.
+
+**3. Gateway: look at the tool it exposes:**
+```bash
+GW=$(terraform output -raw gateway_id)
+aws bedrock-agentcore-control list-gateway-targets --gateway-identifier "$GW"
+```
+The Gateway calls the ask Lambda directly with the tool arguments. You can do the same thing yourself:
+```bash
+aws lambda invoke --function-name ask-my-notes-ask --cli-binary-format raw-in-base64-out --payload '{"question": "What is this project?"}' gateway-style.json
+cat gateway-style.json
+```
 
 ## Teardown (do this whenever you're done for a while)
 

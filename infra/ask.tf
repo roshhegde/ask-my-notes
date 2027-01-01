@@ -76,6 +76,8 @@ resource "aws_lambda_function" "ask" {
       NOTES_BUCKET = aws_s3_bucket.notes.bucket
       # Locally, Floci forwards this Converse call to Ollama (see local/compose.yaml).
       CHAT_MODEL_ID = var.chat_model_id
+      # AgentCore Memory for conversation history. Empty = feature off.
+      MEMORY_ID = local.agentcore_on ? aws_bedrockagentcore_memory.chat[0].id : ""
     })
   }
 

@@ -38,3 +38,25 @@ variable "ollama_embed_model" {
   type        = string
   default     = "nomic-embed-text"
 }
+
+variable "enable_agentcore" {
+  description = <<-EOT
+    Create the AgentCore resources (Memory, Runtime, Gateway). null means
+    "only in the local Floci workspace", so nothing AgentCore lands on real
+    AWS unless you set this to true on purpose.
+  EOT
+  type        = bool
+  default     = null
+}
+
+variable "agentcore_memory_days" {
+  description = "Days AgentCore Memory keeps each conversation event (7-365)."
+  type        = number
+  default     = 7
+}
+
+variable "agent_container_uri" {
+  description = "Container image for the Agent Runtime. On real AWS this must be an arm64 image in ECR. Floci never pulls it."
+  type        = string
+  default     = "000000000000.dkr.ecr.us-east-1.amazonaws.com/ask-my-notes-agent:latest"
+}
