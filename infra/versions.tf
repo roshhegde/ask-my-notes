@@ -4,7 +4,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.0"
+      version = "~> 6.18" # AgentCore resources need 6.17+/6.18+
     }
     archive = {
       source  = "hashicorp/archive"
@@ -38,13 +38,14 @@ provider "aws" {
   dynamic "endpoints" {
     for_each = local.use_floci ? [1] : []
     content {
-      apigatewayv2 = local.floci_url
-      budgets      = local.floci_url
-      iam          = local.floci_url
-      lambda       = local.floci_url
-      logs         = local.floci_url
-      s3           = local.floci_url
-      sts          = local.floci_url
+      apigatewayv2     = local.floci_url
+      bedrockagentcore = local.floci_url
+      budgets          = local.floci_url
+      iam              = local.floci_url
+      lambda           = local.floci_url
+      logs             = local.floci_url
+      s3               = local.floci_url
+      sts              = local.floci_url
     }
   }
 

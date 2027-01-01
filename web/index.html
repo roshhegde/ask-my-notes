@@ -26,6 +26,7 @@
     button { padding: 10px 18px; border: 0; border-radius: 8px; background: var(--accent); color: #fff;
       font: inherit; cursor: pointer; }
     button:disabled { opacity: .6; cursor: wait; }
+    #new { background: transparent; color: var(--accent); border: 1px solid var(--line); margin-left: 8px; }
     .answer { margin-top: 24px; padding: 16px; background: var(--card); border: 1px solid var(--line);
       border-radius: 10px; white-space: pre-wrap; }
     .sources { margin-top: 8px; font-size: .85rem; color: var(--muted); }
@@ -46,6 +47,7 @@
     <textarea id="q" maxlength="500" placeholder="What did I write about Lambda pricing?"></textarea>
   </div>
   <button id="ask">Ask</button>
+  <button id="new" type="button">New conversation</button>
 
   <div id="out"></div>
 </main>
@@ -56,6 +58,14 @@
   const out = document.getElementById("out");
 
   try { urlInput.value = localStorage.getItem("askUrl") || ""; } catch (e) {}
+
+  // The API returns a session_id when AgentCore Memory is on. Sending it back
+  // lets follow-up questions ("tell me more") see the earlier turns.
+  let sessionId = null;
+  document.getElementById("new").addEventListener("click", () => {
+    sessionId = null;
+    show("Started a new conversation.", null, false);
+  });
 
   function show(text, sources, isError) {
     out.innerHTML = "";
@@ -83,12 +93,15 @@
       const res = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ question }),
+        body: JSON.stringify(sessionId ? { question, session_id: sessionId } : { question }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 429) show("Too many requests. Wait a second and try again.", null, true);
       else if (!res.ok) show(data.error || data.message || `Error ${res.status}`, null, true);
-      else show(data.answer, data.sources);
+      else {
+        if (data.session_id) sessionId = data.session_id;
+        show(data.answer, data.sources);
+      }
     } catch (e) {
       show("Couldn't reach the API. Check the URL, that step 3 is deployed, and that this page is served from http://localhost (not opened as a file).", null, true);
     } finally {
